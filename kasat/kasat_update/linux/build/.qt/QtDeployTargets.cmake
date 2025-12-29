@@ -1,0 +1,2 @@
+set(__QT_DEPLOY_TARGET_chain_recurrent_linux_FILE /home/dmitry/osipnew/kasat/kasat_update/linux/build/chain_recurrent_linux)
+set(__QT_DEPLOY_TARGET_chain_recurrent_linux_TYPE EXECUTABLE)

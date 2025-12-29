@@ -3,6 +3,8 @@ import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 
+import heapq
+import logging
 import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
@@ -11,6 +13,14 @@ import subprocess
 
 # путь к собранному C++-ядру
 CORE_PATH = "./symbolic_core"
+
+# --- простое логирование для отладки канонической сортировки ---
+logger = logging.getLogger("canon_sort")
+if not logger.handlers:
+    logger.setLevel(logging.INFO)
+    handler = logging.FileHandler("canon_sort_debug.log", mode="w", encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    logger.addHandler(handler)
 
 
 # ==========================
@@ -38,9 +48,9 @@ TEMPLATES = [
     },
     {
         "name": "custom",
-        "fx": "x*(a - x*x)",
+        "fx": "x*(a - b*x*x)",
         "fy": "b*y",
-        "params": "a=1.25; b=0.5",
+        "params": "a=1.25; b=0.25",
     },
 ]
 
@@ -234,30 +244,143 @@ def canonical_sort_graph(adj):
     n = len(adj)
     adj_list = [sorted(nei) for nei in adj]
 
-    # --- 1. Компоненты сильной связности в каноническом порядке (по убыванию времени выхода) ---
+    # --- 1. Компоненты сильной связности в порядке Kosaraju (ApplyDFS в C# версии) ---
     sccs = strongly_connected_components(adj_list)
+    logger.info("SCCs found (flatten order will be used): %s", sccs)
 
-    # --- 2. Строим новую нумерацию: нумеруем компоненты по порядку, сохраняем порядок обхода внутри ---
+    # --- 2. Граф конденсации (SCC -> SCC) и топологический порядок компонент ---
+    k = len(sccs)
+    comp_id = [-1] * n
+    for cid, comp in enumerate(sccs):
+        for v in comp:
+            comp_id[v] = cid
+
+    cond = [set() for _ in range(k)]
+    indeg = [0] * k
+    for u in range(n):
+        cu = comp_id[u]
+        for v in adj_list[u]:
+            cv = comp_id[v]
+            if cu != cv and cv not in cond[cu]:
+                cond[cu].add(cv)
+                indeg[cv] += 1
+
+    # Приоритет для компонент с нулевой входной степенью: сначала рекуррентные,
+    # далее по количеству достижимых рекуррентных, тай-брейкер — минимальный номер
+    # исходной вершины в компоненте (детерминированность). После выбора корня
+    # обходим его потомков глубиной, чтобы связанные блоки шли подряд.
+    comp_min_vertex = [min(comp) for comp in sccs]
+    is_recurrent_comp = [False] * k
+    for cid, comp in enumerate(sccs):
+        if len(comp) > 1:
+            is_recurrent_comp[cid] = True
+        elif comp and comp[0] in adj_list[comp[0]]:
+            is_recurrent_comp[cid] = True
+
+    # считаем «достижимость рекуррентных» снизу вверх по топологическому порядку конденсации
+    indeg_for_count = indeg.copy()
+    from collections import deque
+    topo = []
+    q = deque(cid for cid, d in enumerate(indeg_for_count) if d == 0)
+    while q:
+        cid = q.popleft()
+        topo.append(cid)
+        for cv in cond[cid]:
+            indeg_for_count[cv] -= 1
+            if indeg_for_count[cv] == 0:
+                q.append(cv)
+
+    reach_rec_count = [0] * k
+    for cid in reversed(topo):
+        total = 1 if is_recurrent_comp[cid] else 0
+        # суммируем достижимые рекуррентные (грубо, допускаем многократный учёт как эвристику)
+        for cv in cond[cid]:
+            total += reach_rec_count[cv]
+        reach_rec_count[cid] = total
+
+    # Полное достижение для удобного объединения соседних компонент в общий блок
+    reach_all = [set() for _ in range(k)]
+    for cid in reversed(topo):
+        reach = set()
+        for cv in cond[cid]:
+            reach.add(cv)
+            reach.update(reach_all[cv])
+        reach_all[cid] = reach
+
+    def priority(cid: int):
+        return (
+            -int(is_recurrent_comp[cid]),
+            -reach_rec_count[cid],
+            comp_min_vertex[cid],
+            cid,
+        )
+
+    zero_indeg = [cid for cid, d in enumerate(indeg) if d == 0]
+    zero_indeg.sort(key=priority)
+
+    ordered_components = []
+    visited_comp = [False] * k
+
+    def dfs_component(cid: int):
+        if visited_comp[cid]:
+            return
+        visited_comp[cid] = True
+        ordered_components.append(cid)
+        for cv in sorted(cond[cid], key=priority):
+            dfs_component(cv)
+
+    for cid in zero_indeg:
+        dfs_component(cid)
+
+    # На всякий случай добираем неохваченные компоненты (не должно быть)
+    if len(ordered_components) < k:
+        for cid in range(k):
+            if not visited_comp[cid]:
+                dfs_component(cid)
+
+    # На всякий случай доберём неохваченные компоненты (не должно быть)
+    if len(ordered_components) < k:
+        for cid in range(k):
+            if cid not in ordered_components:
+                ordered_components.append(cid)
+
+    # --- 3. Строим новую нумерацию по найденному порядку компонент ---
     perm = [-1] * n        # old -> new
     inv_perm = [-1] * n    # new -> old
-    blocks = []            # список блоков (в терминах НОВЫХ номеров)
+    comp_new_indices = []  # новые индексы для каждой компоненты в порядке ordered_components
 
     cur = 0
-    for comp in sccs:
+    for c in ordered_components:
+        comp = sorted(sccs[c])
         block_new_indices = []
         for old_v in comp:
             new_v = cur
             perm[old_v] = new_v
             inv_perm[new_v] = old_v
-            block_new_indices.append(new_v)
             cur += 1
-        blocks.append(block_new_indices)
+            block_new_indices.append(new_v)
+        comp_new_indices.append(block_new_indices)
+
+    # объединяем соседние компоненты в общий блок, если между ними есть путь
+    blocks = []
+    if ordered_components:
+        cur_block = list(comp_new_indices[0])
+        for idx in range(1, len(ordered_components)):
+            prev_c = ordered_components[idx - 1]
+            cur_c = ordered_components[idx]
+            if cur_c in reach_all[prev_c]:
+                cur_block.extend(comp_new_indices[idx])
+            else:
+                blocks.append(cur_block)
+                cur_block = list(comp_new_indices[idx])
+        blocks.append(cur_block)
+    logger.info("Blocks (new indices, topo order, merged by reachability): %s", blocks)
 
     # sanity check
     assert all(p >= 0 for p in perm), "canonical_sort_graph: не пронумеровали какую-то вершину"
     assert all(o >= 0 for o in inv_perm), "canonical_sort_graph: inv_perm заполнен не полностью"
 
-    # --- 3. Перестраиваем список смежности в новой нумерации ---
+    # --- 4. Перестраиваем список смежности в новой нумерации ---
     adj_canon = [set() for _ in range(n)]
     for old_u in range(n):
         new_u = perm[old_u]
@@ -1157,63 +1280,36 @@ class SymbolicImageApp:
             scroll_y.pack(side=tk.RIGHT, fill=tk.Y)
             text.configure(yscrollcommand=scroll_y.set)
 
-            def print_matrix(matrix, block_ranges=None, max_dim=300, base_index=1):
-                """
-                block_ranges: список (start, end) для диагональных блоков в текущей нумерации.
-                Для строк, входящих в блок, рисуем вертикальные черты на границах блока
-                и пунктир выше/ниже блока.
-                """
-                block_ranges = block_ranges or []
+            def print_matrix(matrix, separators=None, max_dim=300, base_index=1):
+                separators = {idx for idx in (separators or set()) if idx < matrix.shape[0]}
                 size = matrix.shape[0]
                 show = min(size, max_dim)
                 cell_width = max(2, len(str(base_index + show - 1)))
                 row_label_width = max(3, len(str(base_index + show - 1)))
 
-                header_parts = [f"{base_index + col:>{cell_width}}" for col in range(show)]
+                header_parts = []
+                for col in range(show):
+                    header_parts.append(f"{base_index + col:>{cell_width}}")
+                    if col in separators:
+                        header_parts.append("|")
                 header = " ".join(header_parts)
                 indent = " " * (row_label_width + 1)
                 text.insert(tk.END, indent + header + "\n")
 
                 line_len = row_label_width + 1 + len(header)
-
-                def build_row_strings(row_idx):
-                    parts = []
-                    mask_parts = []
-                    for col in range(show):
-                        in_block = False
-                        bar_left = ""
-                        bar_right = ""
-                        for start, end in block_ranges:
-                            if start <= row_idx <= end and start <= col <= end:
-                                in_block = True
-                                if col == start:
-                                    bar_left = "|"
-                                if col == end:
-                                    bar_right = "|"
-                                break
-                        val = f"{matrix[row_idx, col]:>{cell_width}}"
-                        parts.append(f"{bar_left}{val}{bar_right}")
-                        if in_block:
-                            mask_parts.append("".join("|" if ch == "|" else "-" for ch in parts[-1]))
-                        else:
-                            mask_parts.append(" " * len(parts[-1]))
-                    row_str = " ".join(parts)
-                    mask_str = " ".join(mask_parts)
-                    return row_str, mask_str
-
-                block_starts = {start for start, _ in block_ranges}
-                block_ends = {end for _, end in block_ranges}
+                sep_line = "-" * line_len + "\n"
 
                 for row in range(show):
-                    row_str, mask_str = build_row_strings(row)
+                    if separators and row in separators and row != 0:
+                        text.insert(tk.END, sep_line)
 
-                    if row in block_starts:
-                        text.insert(tk.END, " " * (row_label_width + 1) + mask_str + "\n")
-
+                    row_parts = []
+                    for col in range(show):
+                        row_parts.append(f"{matrix[row, col]:>{cell_width}}")
+                        if col in separators:
+                            row_parts.append("|")
+                    row_str = " ".join(row_parts)
                     text.insert(tk.END, f"{base_index + row:>{row_label_width}} {row_str}\n")
-
-                    if row in block_ends:
-                        text.insert(tk.END, " " * (row_label_width + 1) + mask_str + "\n")
                 text.insert(tk.END, "\n")
 
                 if size > show:
@@ -1259,19 +1355,16 @@ class SymbolicImageApp:
                     ) + "\n\n"
                 )
 
-                # диапазоны блоков по максимальным подряд идущим 1 на диагонали
-                block_ranges = []
-                i = 0
-                while i < m:
-                    if P_canon[i, i] == 1:
-                        start = i
-                        while i + 1 < m and P_canon[i + 1, i + 1] == 1:
-                            i += 1
-                        end = i
-                        block_ranges.append((start, end))
-                    i += 1
+                # разделители блоков: берём реальные возвратные блоки из blocks
+                block_sizes = [len(b) for b in blocks]
+                prefix = []
+                s = 0
+                for sz in block_sizes:
+                    s += sz
+                    prefix.append(s)
+                separators = {p - 1 for p in prefix[:-1]}
 
-                print_matrix(P_canon, block_ranges=block_ranges, max_dim=300, base_index=1)
+                print_matrix(P_canon, separators=separators, max_dim=300, base_index=1)
 
             # --- блоки (компоненты сильной связности) ---
             text.insert(tk.END, "=== Диагональные блоки (компоненты сильной связности) ===\n")
